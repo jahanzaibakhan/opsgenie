@@ -8,8 +8,12 @@
 #   curl -fsSL https://raw.githubusercontent.com/jahanzaibakhan/opsgenie/main/disk-cleanup-report.sh | bash -s -- 1.2.3.4 5.6.7.8
 #   (no arguments = uses ./servers.txt)
 #
-# Optional env vars (put before "bash"):  PARALLEL=5  MOUNT=/  CONNECT_CMD=cng
+# Optional env vars (put before "bash"):  PARALLEL=5  MOUNT=/  CONNECT_CMD=cng  CONNECT_TIMEOUT=15
 #   e.g.  curl -fsSL <url> | PARALLEL=10 bash -s -- servers.txt
+#
+# CONNECT_TIMEOUT (seconds, default 15): if a server has not answered within this
+# time it is abandoned and listed as TIMEOUT at the end of the report. It only
+# limits the connection; a cleanup that is already running is never cut short.
 
 # Everything is inside main() so bash reads the whole script before running it
 # (required for safe "curl | bash" execution).
@@ -19,6 +23,7 @@ main() {
   local MOUNT="${MOUNT:-/}"
   local PARALLEL="${PARALLEL:-5}"
   CONNECT_CMD="${CONNECT_CMD:-cng}"
+  CONNECT_TIMEOUT="${CONNECT_TIMEOUT:-15}"
   local CLEANUP_URL="https://raw.githubusercontent.com/jahanzaibakhan/opsgenie/main/disk-cleanup.sh"
 
   # cng is usually an alias/function in ~/.bashrc, which only loads in
@@ -65,7 +70,7 @@ main() {
 M='$MOUNT'; URL='$CLEANUP_URL'
 $(cat <<'EOF'
   (set -o pipefail) 2>/dev/null && set -o pipefail
-  usage() { df -Pk "$M" | awk 'NR==2 {print $2, $3, $5}'; }   # size_kb used_kb use%
+  usage() { df -Pk "$M" | awk 'NR==2 {print $2, $3, $4, $5}'; }   # size_kb used_kb avail_kb use%
   SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
   echo "BEFORE $(usage)"
   curl -fsSL "$URL" | $SUDO bash > /tmp/disk-cleanup.log 2>&1
@@ -78,7 +83,7 @@ EOF
 
   # ---- Run in parallel ------------------------------------------------------
   TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-  echo "Running cleanup on ${#SERVERS[@]} server(s), $PARALLEL at a time..." >&2
+  echo "Running cleanup on ${#SERVERS[@]} server(s), $PARALLEL at a time (connect timeout ${CONNECT_TIMEOUT}s)..." >&2
   local i=0 ip
   for ip in "${SERVERS[@]}"; do
     i=$((i + 1))
@@ -91,26 +96,51 @@ EOF
   print_report
 }
 
+# Kill a process and all of its descendants (ssh may be a grandchild of cng).
+kill_tree() {
+  local pid="$1" child
+  for child in $(pgrep -P "$pid" 2>/dev/null); do kill_tree "$child"; done
+  kill "$pid" 2>/dev/null
+}
+
 run_host() {
-  local ip="$1" out="$2" raw
+  local ip="$1" out="$2" raw="$2.raw" pid waited=0 timed_out=0
   # eval so aliases/functions like "cng" work
-  raw=$(eval "$CONNECT_CMD \"\$ip\"" <<< "$REMOTE_SCRIPT" 2>/dev/null)
-  echo "$raw" | tr -d '\r' | awk -v ip="$ip" '
-    /^BEFORE/ {size=$2; ub=$3; pb=$4}
+  ( eval "$CONNECT_CMD \"\$ip\"" <<< "$REMOTE_SCRIPT" > "$raw" 2>/dev/null ) &
+  pid=$!
+
+  # Connected = the remote has printed its BEFORE line. Give up after CONNECT_TIMEOUT.
+  while kill -0 "$pid" 2>/dev/null && ! grep -q '^BEFORE' "$raw" 2>/dev/null; do
+    if [ "$waited" -ge "$CONNECT_TIMEOUT" ]; then
+      timed_out=1; kill_tree "$pid"; break
+    fi
+    sleep 1; waited=$((waited + 1))
+  done
+  wait "$pid" 2>/dev/null
+
+  tr -d '\r' < "$raw" | awk -v ip="$ip" -v to="$timed_out" -v secs="$CONNECT_TIMEOUT" '
+    /^BEFORE/ {size=$2; ub=$3; ab=$4; pb=$5}
     /^RC/     {crc=$2}
-    /^AFTER/  {ua=$3; pa=$4}
+    /^AFTER/  {ua=$3; aa=$4; pa=$5}
     END {
-      if (ub == "")          status = "CONNECT FAILED"
+      if (to == 1)           status = "TIMEOUT (" secs "s)"
+      else if (ub == "")     status = "CONNECT FAILED"
+      else if (crc == "")    status = "DISCONNECTED"
       else if (crc != 0)     status = "SCRIPT ERROR (rc=" crc ")"
       else                   status = "OK"
-      print ip "|" size "|" ub "|" pb "|" ua "|" pa "|" status
+      print ip "|" size "|" ub "|" ab "|" pb "|" ua "|" aa "|" pa "|" status
     }' > "$out"
-  echo "  done: $ip" >&2
+  rm -f "$raw"
+  echo "  done: $ip  ($(cut -d'|' -f9 "$out"))" >&2
 }
 
 print_report() {
   local REPORT="disk-cleanup-$(date +%Y%m%d-%H%M%S).csv"
-  cat "$TMP"/* | awk -F'|' -v csv="$REPORT" '
+  # OK servers first, then errors, then timeouts/connect failures at the very end.
+  cat "$TMP"/[0-9]* | awk -F'|' '{
+      r = ($9 == "OK") ? 0 : ($9 ~ /^(TIMEOUT|CONNECT FAILED)/) ? 2 : 1
+      print r "|" $0 }' | sort -t'|' -k1,1n -s | cut -d'|' -f2- |
+  awk -F'|' -v csv="$REPORT" -v secs="$CONNECT_TIMEOUT" '
     function h(kb,   s, u, i) {
       if (kb == "") return "-"
       s = ""; if (kb < 0) { s = "-"; kb = -kb }
@@ -120,23 +150,27 @@ print_report() {
     }
     function d(v) { return v == "" ? "-" : v }
     BEGIN {
-      fmt = "| %-16s | %-9s | %-11s | %-9s | %-11s | %-9s | %-9s | %-22s |\n"
-      sep = "+------------------+-----------+-------------+-----------+-------------+-----------+-----------+------------------------+"
+      fmt = "| %-16s | %-9s | %-11s | %-12s | %-8s | %-10s | %-11s | %-8s | %-9s | %-22s |\n"
+      sep = "+------------------+-----------+-------------+--------------+----------+------------+-------------+----------+-----------+------------------------+"
       print sep
-      printf fmt, "Server IP", "Disk Size", "Used Before", "Use% Bef", "Used After", "Use% Aft", "Freed", "Status"
+      printf fmt, "Server IP", "Disk Size", "Used Before", "Avail Before", "Use% Bef", "Used After", "Avail After", "Use% Aft", "Freed", "Status"
       print sep
-      print "server_ip,disk_size_kb,used_before_kb,use_pct_before,used_after_kb,use_pct_after,freed_kb,status" > csv
+      print "server_ip,disk_size_kb,used_before_kb,avail_before_kb,use_pct_before,used_after_kb,avail_after_kb,use_pct_after,freed_kb,status" > csv
     }
     {
-      freed = ($3 != "" && $5 != "") ? $3 - $5 : ""
+      freed = ($3 != "" && $6 != "") ? $3 - $6 : ""
       if (freed != "") total += freed
-      if ($7 == "OK") ok++; else bad++
-      printf fmt, $1, h($2), h($3), d($4), h($5), d($6), h(freed), $7
-      print $1 "," $2 "," $3 "," $4 "," $5 "," $6 "," freed "," $7 > csv
+      if ($9 == "OK") ok++
+      else if ($9 ~ /^TIMEOUT/) { tmo++; tlist = tlist "  " $1 "\n" }
+      else { bad++; flist = flist "  " $1 "  (" $9 ")\n" }
+      printf fmt, $1, h($2), h($3), h($4), d($5), h($6), h($7), d($8), h(freed), $9
+      print $1 "," $2 "," $3 "," $4 "," $5 "," $6 "," $7 "," $8 "," freed "," $9 > csv
     }
     END {
       print sep
-      printf "Servers OK: %d   Failed: %d   Total freed: %s   CSV: %s\n", ok, bad, h(total + 0), csv
+      printf "Servers OK: %d   Failed: %d   Timed out: %d   Total freed: %s   CSV: %s\n", ok, bad, tmo, h(total + 0), csv
+      if (flist != "") printf "\nFailed (check manually):\n%s", flist
+      if (tlist != "") printf "\nTimed out, no answer within %ss (check manually):\n%s", secs, tlist
     }'
 }
 
