@@ -74,7 +74,15 @@ $(cat <<'EOF'
   inodes_free() { df -Pi "$M" 2>/dev/null | awk 'NR==2 {print $4}'; }
   SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
   echo "BEFORE $(usage)"
-  curl -fsSL "$URL" | $SUDO bash > /tmp/disk-cleanup.log 2>&1
+  # /tmp may be unwritable (0 free inodes, full disk, or a root-owned old log).
+  # Fall back to /dev/shm (RAM, uses no disk inodes), then /dev/null, so the
+  # cleanup still runs instead of bash failing the redirect with rc=1.
+  LOG=/tmp/disk-cleanup.log
+  for L in /tmp/disk-cleanup.log /dev/shm/disk-cleanup.log /dev/null; do
+    if { : >> "$L"; } 2>/dev/null; then LOG="$L"; break; fi
+  done
+  echo "LOG $LOG"
+  curl -fsSL "$URL" | $SUDO bash > "$LOG" 2>&1
   echo "RC $?"
   echo "AFTER $(usage) $(inodes_free)"
   exit 0
