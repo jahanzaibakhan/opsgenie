@@ -3,6 +3,7 @@
 # Safely reclaim disk space from duplicity cache, leftover backup SQL dumps,
 # and oversized log files. Optionally clears oversized application caches
 # (WordPress, Magento, Laravel).
+# Plugin backups: curl -fsSL https://raw.githubusercontent.com/jahanzaibakhan/opsgenie/main/disk-cleanup.sh | bash -s -- --clear-plugin-backups
 # Fast default: curl -fsSL https://raw.githubusercontent.com/jahanzaibakhan/opsgenie/main/disk-cleanup.sh | bash
 # Full audit:   curl -fsSL https://raw.githubusercontent.com/jahanzaibakhan/opsgenie/main/disk-cleanup.sh | bash -s -- --full-scan
 # App caches:   curl -fsSL https://raw.githubusercontent.com/jahanzaibakhan/opsgenie/main/disk-cleanup.sh | bash -s -- --clear-app-cache
@@ -17,8 +18,31 @@ readonly BACKUP_ROOT="/home/backups"
 readonly LOG_LIMIT_BYTES=$((100 * 1024 * 1024))
 # An application's cache is cleared only when it is larger than this.
 readonly CACHE_LIMIT_BYTES=$((100 * 1024 * 1024))
+# WordPress backup-plugin folders, relative to the docroot ("Name|glob").
+# Globs are expanded per application, so folders with random suffixes match.
+readonly -a WP_BACKUP_PLUGIN_DIRS=(
+    "All-in-One WP Migration|wp-content/ai1wm-backups"
+    "UpdraftPlus|wp-content/updraft"
+    "Duplicator|wp-content/backups-dup-lite"
+    "Duplicator Pro|wp-content/backups-dup-pro"
+    "Duplicator (old)|wp-snapshots"
+    "WPvivid|wp-content/wpvividbackups"
+    "BackWPup|wp-content/uploads/backwpup-*-backups"
+    "BackWPup (old)|wp-content/uploads/backwpup-*"
+    "Solid Backups/BackupBuddy|wp-content/uploads/backupbuddy_backups"
+    "Backup Migration|wp-content/backup-migration-*/backups"
+    "Backup Guard|wp-content/uploads/backup-guard"
+    "WP Staging|wp-content/uploads/wp-staging/backups"
+    "WP Database Backup|wp-content/uploads/db-backup"
+)
+# Only backup archives are removed, never the plugin's .htaccess/index guard files.
+readonly WP_BACKUP_FILE_REGEX='.*\.(wpress|zip|gz|tgz|tar|bz2|7z|sql|daf|crypt)$'
+# Files from the newest backup's day are kept as the latest restore point
+# (UpdraftPlus, BackWPup and Duplicator split one backup into several files).
+readonly WP_BACKUP_KEEP_WINDOW_SECS=$((24 * 3600))
 FULL_SCAN=false
 CLEAR_APP_CACHE=false
+CLEAR_PLUGIN_BACKUPS=false
 declare -a CLEANED_ITEMS=()
 declare -a FAILED_ITEMS=()
 declare -i EXPECTED_RECLAIMED_BYTES=0
@@ -26,7 +50,7 @@ declare -i OBSERVED_RECLAIMED_BYTES=0
 
 usage() {
     cat <<'EOF'
-Usage: disk-cleanup.sh [--full-scan] [--clear-app-cache]
+Usage: disk-cleanup.sh [--full-scan] [--clear-app-cache] [--clear-plugin-backups]
 
 Without arguments, the script uses fast mode. It clears the duplicity cache,
 removes .sql files left by failed backups anywhere under /home/backups, checks
@@ -38,7 +62,13 @@ directories for oversized logs, and reports disk space before and after cleanup.
                    and search the entire root filesystem for eligible oversized
                    log files.
 --clear-app-cache  Also clear WordPress, Magento, and Laravel caches larger than
-                   100 MiB in each application.
+                   100 MiB in each application, and list old backups made by
+                   WordPress backup plugins (All-in-One WP Migration,
+                   UpdraftPlus, Duplicator, WPvivid, BackWPup, ...). When run
+                   in a terminal it asks before deleting them.
+--clear-plugin-backups
+                   Delete old WordPress backup-plugin archives without asking.
+                   The newest backup set in each plugin folder is always kept.
 EOF
 }
 
@@ -47,6 +77,7 @@ parse_arguments() {
         case "$1" in
             --full-scan) FULL_SCAN=true ;;
             --clear-app-cache) CLEAR_APP_CACHE=true ;;
+            --clear-plugin-backups) CLEAR_PLUGIN_BACKUPS=true ;;
             -h|--help) usage; exit 0 ;;
             *)
                 error "ERROR: Unknown option: $1"
@@ -567,6 +598,112 @@ clean_application_caches() {
     (( count > 0 )) || warning "• No application caches above 100 MiB found."
 }
 
+# List the backup archives in one plugin folder, oldest first, and print the
+# ones older than the newest backup set as "bytes<TAB>path", one per line
+# (newline-separated: mawk, the Debian default awk, cannot split on NUL).
+old_plugin_backup_files() {
+    local dir="$1"
+    sudo find "$dir" -xdev -maxdepth 2 -type f -regextype posix-extended \
+        -iregex "$WP_BACKUP_FILE_REGEX" -size +1M -printf '%T@\t%b\t%p\n' 2>/dev/null |
+        sort -t $'\t' -k1,1n |
+        awk -F '\t' -v win="$WP_BACKUP_KEEP_WINDOW_SECS" '
+            { t[NR] = $1; b[NR] = $2 * 512; p[NR] = $0; sub(/^[^\t]*\t[^\t]*\t/, "", p[NR]) }
+            END {
+                if (NR == 0) exit
+                for (i = 1; i <= NR; i++)
+                    if (t[i] < t[NR] - win) printf "%.0f\t%s\n", b[i], p[i]
+            }'
+}
+
+clean_wordpress_plugin_backups() {
+    section "WordPress backup-plugin archives (All-in-One WP Migration, UpdraftPlus, Duplicator, ...)"
+    if [[ ! -d "$APP_ROOT" ]]; then
+        warning "• Application directory not found: $APP_ROOT"
+        return
+    fi
+
+    local app_link app_dir app_name docroot entry plugin pattern dir line bytes path
+    local total_bytes kept_bytes old_bytes old_count grand_old=0 grand_count=0
+    local -A seen=() seen_dir=()
+    local -a delete_files=() delete_bytes=()
+
+    shopt -s nullglob
+    for app_link in "$APP_ROOT"/*; do
+        app_dir=$(readlink -f -- "$app_link") || continue
+        [[ -n "${seen[$app_dir]:-}" ]] && continue
+        seen[$app_dir]=1
+        docroot="$app_dir/public_html"
+        sudo test -f "$docroot/wp-config.php" || continue
+        app_name=$(basename "$app_dir")
+
+        for entry in "${WP_BACKUP_PLUGIN_DIRS[@]}"; do
+            plugin=${entry%%|*}
+            pattern=${entry#*|}
+            # sudo: the docroot may not be readable by the login user.
+            while IFS= read -r dir; do
+                [[ -n "$dir" && -z "${seen_dir[$dir]:-}" ]] || continue
+                seen_dir[$dir]=1
+                total_bytes=$(directory_size_bytes "$dir" || echo 0)
+                (( ${total_bytes:-0} > 0 )) || continue
+                old_bytes=0; old_count=0
+                while IFS=$'\t' read -r bytes path; do
+                    delete_files+=("$path"); delete_bytes+=("$bytes")
+                    old_bytes=$((old_bytes + bytes)); ((old_count++))
+                done < <(old_plugin_backup_files "$dir")
+                kept_bytes=$((total_bytes > old_bytes ? total_bytes - old_bytes : 0))
+                printf '• %-22s %-26s %10s total, %10s in %d old file(s)\n' \
+                    "$app_name" "$plugin" "$(human_size "$total_bytes")" "$(human_size "$old_bytes")" "$old_count"
+                echo "    $dir"
+                grand_old=$((grand_old + old_bytes)); grand_count=$((grand_count + old_count))
+            done < <(sudo bash -c 'shopt -s nullglob; for d in "$1"/$2; do [[ -d "$d" && ! -L "$d" ]] && echo "$d"; done' _ "$docroot" "$pattern")
+        done
+    done
+    shopt -u nullglob
+
+    if (( ${#seen_dir[@]} == 0 )); then
+        warning "• No WordPress backup-plugin folders found."
+        return
+    fi
+    if (( grand_count == 0 )); then
+        success "✓ Only the latest backup set is present in each plugin folder; nothing to remove."
+        return
+    fi
+
+    echo
+    warning "• $grand_count old backup file(s), $(human_size "$grand_old") in total, can be removed."
+    warning "• The newest backup set in each folder is kept as the site's latest restore point."
+
+    local answer=""
+    if [[ "$CLEAR_PLUGIN_BACKUPS" != true ]]; then
+        # Ask only when a person is watching: stdout is a terminal and /dev/tty
+        # opens. Under "curl | bash" stdin is the script, so read from /dev/tty.
+        # Never prompt when output is redirected (for example disk-cleanup-report.sh).
+        if [[ -t 1 ]] && { exec 3</dev/tty; } 2>/dev/null; then
+            read -r -t 120 -u 3 -p "Delete these $grand_count old plugin backup file(s)? [y/N] " answer || answer=""
+            exec 3<&-
+            echo
+        fi
+        if [[ ! "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+            warning "• Plugin backups were not deleted. Re-run with --clear-plugin-backups to delete them."
+            return
+        fi
+    fi
+
+    local i
+    for i in "${!delete_files[@]}"; do
+        path=${delete_files[$i]}
+        bytes=${delete_bytes[$i]}
+        if sudo rm -f -- "$path"; then
+            EXPECTED_RECLAIMED_BYTES+=bytes
+            CLEANED_ITEMS+=("$path ($(human_size "$bytes") removed)")
+            success "✓ Removed: $path ($(human_size "$bytes"))"
+        else
+            FAILED_ITEMS+=("$path")
+            error "ERROR: Could not remove: $path"
+        fi
+    done
+}
+
 truncate_large_logs() {
     section "Log and mailbox files larger than 100 MiB"
     local file apparent_bytes bytes scan_label
@@ -646,6 +783,9 @@ main() {
 
     section "Disk cleanup started: $(date '+%Y-%m-%d %H:%M:%S %Z')"
     warning "This script clears only the contents of $DUPLICITY_CACHE, removes .sql files from all folders in $BACKUP_ROOT, and truncates log and mailbox files over 100 MiB."
+    if [[ "$CLEAR_PLUGIN_BACKUPS" == true ]]; then
+        warning "Plugin backup mode is enabled; old WordPress backup-plugin archives will be deleted (the newest set in each folder is kept)."
+    fi
     if [[ "$CLEAR_APP_CACHE" == true ]]; then
         warning "App cache mode is enabled; WordPress, Magento, and Laravel caches over 100 MiB will also be cleared."
     fi
@@ -671,6 +811,7 @@ main() {
     clean_duplicity_cache
     clean_backup_sql_files
     [[ "$CLEAR_APP_CACHE" == true ]] && clean_application_caches
+    [[ "$CLEAR_APP_CACHE" == true || "$CLEAR_PLUGIN_BACKUPS" == true ]] && clean_wordpress_plugin_backups
     truncate_large_logs
 
     section "Cleanup details"
