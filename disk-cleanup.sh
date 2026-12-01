@@ -609,21 +609,59 @@ clean_application_caches() {
     (( count > 0 )) || warning "• No application caches above 100 MiB found."
 }
 
-# List the backup archives in one plugin folder, oldest first, and print the
-# ones older than the newest backup set as "bytes<TAB>path", one per line
-# (newline-separated: mawk, the Debian default awk, cannot split on NUL).
+# List the backup archives in one plugin folder and print the ones older than
+# the newest backup set as "bytes<TAB>path", one per line (newline-separated:
+# mawk, the Debian default awk, cannot split on NUL).
+#
+# A backup's date is read from its file name when every archive has one
+# (UpdraftPlus backup_2026-09-08-2255_..., All-in-One WP Migration
+# site-20260908-225500-..., Duplicator ..._20260908225500_..., BackWPup
+# ..._2026-09-08_22-55-00...). File times are not reliable: a restore or
+# migration downloads or copies every set at once, so they all look new.
+# Files from the newest backup's day are kept. Without dates in the names, the
+# file time is used and files within 24h of the newest are kept.
+# UpdraftPlus restore leftovers (*-old folders) are skipped here and handled
+# separately.
 old_plugin_backup_files() {
     local dir="$1"
-    sudo find "$dir" -xdev -maxdepth 2 -type f -regextype posix-extended \
-        -iregex "$WP_BACKUP_FILE_REGEX" -size +1M -printf '%T@\t%b\t%p\n' 2>/dev/null |
-        sort -t $'\t' -k1,1n |
+    sudo find "$dir" -xdev -maxdepth 2 \( -type d \( -name '*-old' -o -name emptydir \) -prune \) -o \
+        -type f -regextype posix-extended -iregex "$WP_BACKUP_FILE_REGEX" -size +1M \
+        -printf '%T@\t%b\t%p\n' 2>/dev/null |
         awk -F '\t' -v win="$WP_BACKUP_KEEP_WINDOW_SECS" '
-            { t[NR] = $1; b[NR] = $2 * 512; p[NR] = $0; sub(/^[^\t]*\t[^\t]*\t/, "", p[NR]) }
+            function name_key(path,   base, k) {
+                base = path; sub(/.*\//, "", base)
+                if (!match(base, /20[0-9][0-9][-_]?[01][0-9][-_]?[0-3][0-9]([-_]?[0-2][0-9][-_]?[0-5][0-9])?/)) return ""
+                k = substr(base, RSTART, RLENGTH); gsub(/[^0-9]/, "", k)
+                while (length(k) < 12) k = k "0"
+                return k
+            }
+            {
+                n++; t[n] = $1; b[n] = $2 * 512
+                p[n] = $0; sub(/^[^\t]*\t[^\t]*\t/, "", p[n])
+                k[n] = name_key(p[n]); if (k[n] == "") named = "no"
+                if (t[n] > tmax) tmax = t[n]
+                if (k[n] > kmax) kmax = k[n]
+            }
             END {
-                if (NR == 0) exit
-                for (i = 1; i <= NR; i++)
-                    if (t[i] < t[NR] - win) printf "%.0f\t%s\n", b[i], p[i]
+                if (n == 0) exit
+                for (i = 1; i <= n; i++) {
+                    if (named != "no") old = (substr(k[i], 1, 8) < substr(kmax, 1, 8))
+                    else               old = (t[i] < tmax - win)
+                    if (old) printf "%.0f\t%s\n", b[i], p[i]
+                }
             }'
+}
+
+# UpdraftPlus moves the site's previous plugins/themes/uploads into
+# wp-content/updraft/*-old during a restore or migration and leaves them there
+# until "Delete old folders" is pressed in its settings. Print them as
+# "bytes<TAB>path".
+updraft_restore_leftovers() {
+    local dir="$1" odir
+    [[ "$dir" == */wp-content/updraft ]] || return 0
+    while IFS= read -r -d '' odir; do
+        printf '%s\t%s\n' "$(directory_size_bytes "$odir" || echo 0)" "$odir"
+    done < <(sudo find "$dir" -mindepth 1 -maxdepth 1 -type d \( -name '*-old' -o -name emptydir \) -print0 2>/dev/null)
 }
 
 clean_wordpress_plugin_backups() {
@@ -660,9 +698,9 @@ clean_wordpress_plugin_backups() {
                 while IFS=$'\t' read -r bytes path; do
                     delete_files+=("$path"); delete_bytes+=("$bytes")
                     old_bytes=$((old_bytes + bytes)); ((old_count++))
-                done < <(old_plugin_backup_files "$dir")
+                done < <(old_plugin_backup_files "$dir"; updraft_restore_leftovers "$dir")
                 kept_bytes=$((total_bytes > old_bytes ? total_bytes - old_bytes : 0))
-                printf '• %-22s %-26s %10s total, %10s in %d old file(s)\n' \
+                printf '• %-22s %-26s %10s total, %10s in %d old item(s)\n' \
                     "$app_name" "$plugin" "$(human_size "$total_bytes")" "$(human_size "$old_bytes")" "$old_count"
                 echo "    $dir"
                 grand_old=$((grand_old + old_bytes)); grand_count=$((grand_count + old_count))
@@ -681,8 +719,9 @@ clean_wordpress_plugin_backups() {
     fi
 
     echo
-    warning "• $grand_count old backup file(s), $(human_size "$grand_old") in total, can be removed."
+    warning "• $grand_count old backup item(s), $(human_size "$grand_old") in total, can be removed."
     warning "• The newest backup set in each folder is kept as the site's latest restore point."
+    warning "• UpdraftPlus *-old folders are the site's files from before a restore/migration (its \"Delete old folders\" button removes the same)."
 
     local answer=""
     if [[ "$CLEAR_PLUGIN_BACKUPS" != true ]]; then
@@ -690,7 +729,7 @@ clean_wordpress_plugin_backups() {
         # opens. Under "curl | bash" stdin is the script, so read from /dev/tty.
         # Never prompt when output is redirected (for example disk-cleanup-report.sh).
         if [[ -t 1 ]] && { exec 3</dev/tty; } 2>/dev/null; then
-            read -r -t 120 -u 3 -p "Delete these $grand_count old plugin backup file(s)? [y/N] " answer || answer=""
+            read -r -t 120 -u 3 -p "Delete these $grand_count old plugin backup item(s)? [y/N] " answer || answer=""
             exec 3<&-
             echo
         fi
@@ -704,7 +743,17 @@ clean_wordpress_plugin_backups() {
     for i in "${!delete_files[@]}"; do
         path=${delete_files[$i]}
         bytes=${delete_bytes[$i]}
-        if sudo rm -f -- "$path"; then
+        if sudo test -d "$path"; then
+            # Only UpdraftPlus restore leftovers are ever directories here.
+            case "$path" in
+                */wp-content/updraft/*-old|*/wp-content/updraft/emptydir) ;;
+                *) FAILED_ITEMS+=("$path (unexpected folder, skipped)"); continue ;;
+            esac
+            sudo rm -rf -- "$path"
+        else
+            sudo rm -f -- "$path"
+        fi
+        if ! sudo test -e "$path"; then
             EXPECTED_RECLAIMED_BYTES+=bytes
             CLEANED_ITEMS+=("$path ($(human_size "$bytes") removed)")
             success "✓ Removed: $path ($(human_size "$bytes"))"
