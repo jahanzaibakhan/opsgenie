@@ -71,11 +71,12 @@ M='$MOUNT'; URL='$CLEANUP_URL'
 $(cat <<'EOF'
   (set -o pipefail) 2>/dev/null && set -o pipefail
   usage() { df -Pk "$M" | awk 'NR==2 {print $2, $3, $4, $5}'; }   # size_kb used_kb avail_kb use%
+  inodes_free() { df -Pi "$M" 2>/dev/null | awk 'NR==2 {print $4}'; }
   SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
   echo "BEFORE $(usage)"
   curl -fsSL "$URL" | $SUDO bash > /tmp/disk-cleanup.log 2>&1
   echo "RC $?"
-  echo "AFTER $(usage)"
+  echo "AFTER $(usage) $(inodes_free)"
   exit 0
 EOF
 )
@@ -121,14 +122,14 @@ run_host() {
   tr -d '\r' < "$raw" | awk -v ip="$ip" -v to="$timed_out" -v secs="$CONNECT_TIMEOUT" '
     /^BEFORE/ {size=$2; ub=$3; ab=$4; pb=$5}
     /^RC/     {crc=$2}
-    /^AFTER/  {ua=$3; aa=$4; pa=$5}
+    /^AFTER/  {ua=$3; aa=$4; pa=$5; fi=$6}
     END {
       if (to == 1)           status = "TIMEOUT (" secs "s)"
       else if (ub == "")     status = "CONNECT FAILED"
       else if (crc == "")    status = "DISCONNECTED"
       else if (crc != 0)     status = "SCRIPT ERROR (rc=" crc ")"
       else                   status = "OK"
-      print ip "|" size "|" ub "|" ab "|" pb "|" ua "|" aa "|" pa "|" status
+      print ip "|" size "|" ub "|" ab "|" pb "|" ua "|" aa "|" pa "|" status "|" fi
     }' > "$out"
   rm -f "$raw"
   echo "  done: $ip  ($(cut -d'|' -f9 "$out"))" >&2
@@ -149,13 +150,19 @@ print_report() {
       return s sprintf("%.1f%s", kb, u[i])
     }
     function d(v) { return v == "" ? "-" : v }
+    function n(c,   u, i) {           # inode count: 4823112 -> 4.8M
+      if (c == "" || c !~ /^[0-9]+$/) return "-"
+      split(" K M B", u, " "); i = 0
+      while (c >= 1000 && i < 3) { c /= 1000; i++ }
+      return i == 0 ? c : sprintf("%.1f%s", c, u[i])
+    }
     BEGIN {
-      fmt = "| %-16s | %-9s | %-11s | %-12s | %-8s | %-10s | %-11s | %-8s | %-9s | %-22s |\n"
-      sep = "+------------------+-----------+-------------+--------------+----------+------------+-------------+----------+-----------+------------------------+"
+      fmt = "| %-16s | %-11s | %-8s | %-10s | %-11s | %-11s | %-8s | %-9s | %-22s |\n"
+      sep = "+------------------+-------------+----------+------------+-------------+-------------+----------+-----------+------------------------+"
       print sep
-      printf fmt, "Server IP", "Disk Size", "Used Before", "Avail Before", "Use% Bef", "Used After", "Avail After", "Use% Aft", "Freed", "Status"
+      printf fmt, "Server IP", "Used Before", "Use% Bef", "Used After", "Free Inodes", "Avail After", "Use% Aft", "Freed", "Status"
       print sep
-      print "server_ip,disk_size_kb,used_before_kb,avail_before_kb,use_pct_before,used_after_kb,avail_after_kb,use_pct_after,freed_kb,status" > csv
+      print "server_ip,used_before_kb,use_pct_before,used_after_kb,free_inodes,avail_after_kb,use_pct_after,freed_kb,status" > csv
     }
     {
       freed = ($3 != "" && $6 != "") ? $3 - $6 : ""
@@ -163,8 +170,8 @@ print_report() {
       if ($9 == "OK") ok++
       else if ($9 ~ /^TIMEOUT/) { tmo++; tlist = tlist "  " $1 "\n" }
       else { bad++; flist = flist "  " $1 "  (" $9 ")\n" }
-      printf fmt, $1, h($2), h($3), h($4), d($5), h($6), h($7), d($8), h(freed), $9
-      print $1 "," $2 "," $3 "," $4 "," $5 "," $6 "," $7 "," $8 "," freed "," $9 > csv
+      printf fmt, $1, h($3), d($5), h($6), n($10), h($7), d($8), h(freed), $9
+      print $1 "," $3 "," $5 "," $6 "," $10 "," $7 "," $8 "," freed "," $9 > csv
     }
     END {
       print sep
