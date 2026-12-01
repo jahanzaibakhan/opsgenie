@@ -9,6 +9,15 @@
 #   (no arguments = uses ./servers.txt)
 #
 # Optional env vars (put before "bash"):  PARALLEL=5  MOUNT=/  CONNECT_CMD=cng  CONNECT_TIMEOUT=15
+#                                         CLEANUP_ARGS="--clear-app-cache --clear-plugin-backups"
+#
+# CLEANUP_ARGS: options passed to disk-cleanup.sh on every server (default: none,
+# the normal cleanup). Allowed: --clear-app-cache, --clear-plugin-backups, --full-scan
+#   --clear-app-cache       also clear WordPress/Magento/Laravel caches over 100 MiB
+#                           (old plugin backups are only listed, never deleted)
+#   --clear-plugin-backups  also delete old WordPress backup-plugin archives
+#                           (the newest backup set in each plugin folder is kept)
+#   e.g.  curl -fsSL <url> | CLEANUP_ARGS="--clear-app-cache" PARALLEL=5 bash -s -- servers.txt
 #   e.g.  curl -fsSL <url> | PARALLEL=10 bash -s -- servers.txt
 #
 # CONNECT_TIMEOUT (seconds, default 15): if a server has not answered within this
@@ -24,6 +33,16 @@ main() {
   local PARALLEL="${PARALLEL:-5}"
   CONNECT_CMD="${CONNECT_CMD:-cng}"
   CONNECT_TIMEOUT="${CONNECT_TIMEOUT:-15}"
+  local CLEANUP_ARGS="${CLEANUP_ARGS:-}" arg
+  # Only known options: the value is pasted into the command sent to each server.
+  for arg in $CLEANUP_ARGS; do
+    case "$arg" in
+      --clear-app-cache|--clear-plugin-backups|--full-scan) ;;
+      *) echo "ERROR: CLEANUP_ARGS: unknown option '$arg'. Allowed: --clear-app-cache --clear-plugin-backups --full-scan" >&2
+         return 1 ;;
+    esac
+  done
+  CLEANUP_ARGS=$(echo $CLEANUP_ARGS)   # normalise spacing
   local CLEANUP_URL="https://raw.githubusercontent.com/jahanzaibakhan/opsgenie/main/disk-cleanup.sh"
 
   # cng is usually an alias/function in ~/.bashrc, which only loads in
@@ -67,7 +86,7 @@ main() {
 
   # ---- Commands sent to each server -----------------------------------------
   REMOTE_SCRIPT="{
-M='$MOUNT'; URL='$CLEANUP_URL'
+M='$MOUNT'; URL='$CLEANUP_URL'; ARGS='$CLEANUP_ARGS'
 $(cat <<'EOF'
   (set -o pipefail) 2>/dev/null && set -o pipefail
   usage() { df -Pk "$M" | awk 'NR==2 {print $2, $3, $4, $5}'; }   # size_kb used_kb avail_kb use%
@@ -82,7 +101,7 @@ $(cat <<'EOF'
     if { : >> "$L"; } 2>/dev/null; then LOG="$L"; break; fi
   done
   echo "LOG $LOG"
-  curl -fsSL "$URL" | $SUDO bash > "$LOG" 2>&1
+  curl -fsSL "$URL" | $SUDO bash -s -- $ARGS > "$LOG" 2>&1
   echo "RC $?"
   echo "AFTER $(usage) $(inodes_free)"
   exit 0
@@ -93,6 +112,7 @@ EOF
   # ---- Run in parallel ------------------------------------------------------
   TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
   echo "Running cleanup on ${#SERVERS[@]} server(s), $PARALLEL at a time (connect timeout ${CONNECT_TIMEOUT}s)..." >&2
+  echo "Cleanup mode: ${CLEANUP_ARGS:-normal (no options)}" >&2
   local i=0 ip
   for ip in "${SERVERS[@]}"; do
     i=$((i + 1))
