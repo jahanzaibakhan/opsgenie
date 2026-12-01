@@ -125,7 +125,9 @@ show_disk_usage() {
 # physical free space (Size - Used, which includes root-reserved blocks).
 filesystem_free_space() {
     df -PB1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x vfat -x efivarfs 2>/dev/null |
-        awk 'NR > 1 { print $6 "\t" $4 "\t" ($2 - $3) }'
+        # printf %.0f: mawk prints computed values over 2^31 as 3.26e+09, which
+        # breaks bash arithmetic. Keep them as plain integers.
+        awk 'NR > 1 { printf "%s\t%s\t%.0f\n", $6, $4, ($2 - $3) }'
 }
 
 show_reclaimed_space() {
@@ -194,7 +196,7 @@ show_deleted_open_files() {
                 for (i = 11; i <= NF; i++) name = name " " $i
                 print $7 "\t" $1 "\t" $2 "\t" name
             }
-            END { if (total > 0) print "TOTAL\t" total }
+            END { if (total > 0) printf "TOTAL\t%.0f\n", total }
         ')
 
     if [[ -z "$output" ]]; then
