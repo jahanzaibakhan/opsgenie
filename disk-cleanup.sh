@@ -55,8 +55,8 @@ Usage: disk-cleanup.sh [--full-scan] [--clear-app-cache] [--clear-plugin-backups
 Without arguments, the script uses fast mode. It clears the duplicity cache,
 removes .sql files left by failed backups anywhere under /home/backups, checks
 /var/log, /var/mail, application log directories, framework logs (Magento
-var/log, Laravel storage/logs, WordPress wp-content/debug.log), and PM2 log
-directories for oversized logs, and reports disk space before and after cleanup.
+var/log, Laravel storage/logs, WordPress wp-content/debug.log), PM2 log
+directories, and MySQL/MariaDB general, slow and error logs for oversized logs, and reports disk space before and after cleanup.
 
 --full-scan        Include recursive top-directory and application-size reports,
                    and search the entire root filesystem for eligible oversized
@@ -298,8 +298,19 @@ show_top_applications() {
     )
 }
 
+# Files in the MySQL/MariaDB data directory that end in .log but are part of
+# the database itself. Truncating them can corrupt or crash the server.
+is_mysql_internal_file() {
+    case "${1##*/}" in
+        tc.log|ddl_recovery.log|ddl_log.log|ib_logfile*|ib_*|aria_log*|*-bin.*|*-relay-bin.*|relay-log.info|master.info|*.ibd|*.frm|*.MYD|*.MYI|*.MAD|*.MAI)
+            return 0 ;;
+    esac
+    return 1
+}
+
 is_log_file() {
     local path="$1"
+    is_mysql_internal_file "$path" && return 1
     case "$path" in
         # /var/mail: local mailboxes (e.g. root's cron mail) grow without rotation.
         /var/log/*|/var/mail/*|*.log|*.log.[0-9]*|*.log-????????|*.out|*.err)
@@ -773,6 +784,78 @@ truncate_large_logs() {
     (( count > 0 )) || warning "• No qualifying log files found."
 }
 
+# MySQL/MariaDB general, slow-query and error logs. They live in the data
+# directory (/var/lib/mysql), which the fast scan does not walk, and a
+# forgotten general_log=ON can grow to tens of GiB. mysqld opens these logs in
+# append mode, so truncating them in place frees the space immediately and
+# mysqld keeps logging into the same file. Binary logs, relay logs, redo/undo
+# logs, tc.log and ddl_recovery.log are never touched.
+truncate_mysql_logs() {
+    section "MySQL/MariaDB logs larger than 100 MiB"
+    local datadir="/var/lib/mysql" general_on="" general_file="" slow_file="" error_file=""
+    local row file name apparent_bytes bytes count=0 host host_short
+    local -a candidates=()
+    local -A seen=()
+
+    # Ask the server where its logs are. sudo mysql uses root's socket auth or
+    # /root/.my.cnf on Cloudways; failure just falls back to name matching.
+    if command -v mysql >/dev/null 2>&1; then
+        row=$(sudo timeout 10 mysql -NBe \
+            "SELECT @@datadir, @@general_log, @@general_log_file, @@slow_query_log_file, @@log_error" \
+            2>/dev/null | head -1)
+        if [[ -n "$row" ]]; then
+            IFS=$'\t' read -r datadir general_on general_file slow_file error_file <<< "$row"
+            datadir=${datadir%/}
+        fi
+    fi
+    if ! sudo test -d "$datadir"; then
+        warning "• MySQL data directory not found ($datadir)."
+        return
+    fi
+
+    for file in "$general_file" "$slow_file" "$error_file"; do
+        [[ -n "$file" && "$file" != "stderr" ]] || continue
+        file=${file#./}
+        [[ "$file" == /* ]] || file="$datadir/$file"
+        candidates+=("$file")
+    done
+    # Default names, for servers where the query above did not work.
+    host=$(hostname 2>/dev/null); host_short=${host%%.*}
+    while IFS= read -r -d '' file; do
+        name=${file##*/}
+        case "$name" in
+            general*.log|*slow*.log|*.err|mysql.log|mysqld.log|"$host.log"|"$host_short.log")
+                candidates+=("$file") ;;
+        esac
+    done < <(sudo find "$datadir" -maxdepth 1 -type f -size +100M -print0 2>/dev/null)
+
+    for file in "${candidates[@]}"; do
+        [[ -z "${seen[$file]:-}" ]] || continue
+        seen[$file]=1
+        is_mysql_internal_file "$file" && continue
+        sudo test -f "$file" || continue
+        apparent_bytes=$(sudo stat -c '%s' -- "$file" 2>/dev/null || echo 0)
+        (( apparent_bytes > LOG_LIMIT_BYTES )) || continue
+        bytes=$(allocated_file_bytes "$file" || echo 0)
+        if sudo truncate -s 0 -- "$file"; then
+            EXPECTED_RECLAIMED_BYTES+=bytes
+            CLEANED_ITEMS+=("$file ($(human_size "$bytes") truncated)")
+            success "✓ Truncated: $file ($(human_size "$bytes"))"
+            ((count++))
+        else
+            FAILED_ITEMS+=("$file")
+            error "ERROR: Could not truncate: $file"
+        fi
+    done
+
+    (( count > 0 )) || warning "• No MySQL log files over 100 MiB found."
+    if [[ "$general_on" == 1 ]]; then
+        warning "• general_log is ON, so ${general_file:-the general log} will keep growing quickly."
+        warning "  Turn it off unless someone is actively debugging: sudo mysql -e \"SET GLOBAL general_log = OFF\""
+        warning "  (also remove general_log=1 from the MySQL config so it stays off after a restart)."
+    fi
+}
+
 main() {
     parse_arguments "$@"
 
@@ -813,6 +896,7 @@ main() {
     [[ "$CLEAR_APP_CACHE" == true ]] && clean_application_caches
     [[ "$CLEAR_APP_CACHE" == true || "$CLEAR_PLUGIN_BACKUPS" == true ]] && clean_wordpress_plugin_backups
     truncate_large_logs
+    truncate_mysql_logs
 
     section "Cleanup details"
     if (( ${#CLEANED_ITEMS[@]} > 0 )); then
