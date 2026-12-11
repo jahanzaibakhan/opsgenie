@@ -24,7 +24,8 @@ sudo apt install php-fpm php-mysql php-curl php-gd php-mbstring php-xml php-xmlr
 echo "========== Creating MySQL Database and User =========="
 DB_NAME="wordpress"
 DB_USER="wpuser"
-DB_PASS="REMOVED-SECRET"
+DB_PASS="${DB_PASS:-$(openssl rand -base64 24 | tr -d "/+=\n")}"
+echo "Generated DB password for ${DB_USER}: ${DB_PASS}  (save it now)"
 
 sudo mysql -u root <<EOF
 CREATE DATABASE ${DB_NAME} DEFAULT CHARACTER SET utf8 COLLATE utf8_unicode_ci;
