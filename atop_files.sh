@@ -4,9 +4,9 @@
 # CONFIGURATION
 # ==============================
 SRC_DIR="/var/log/atop"
-DEST_USER="credserver"
-DEST_PASS="REMOVED-SECRET"
-DEST_IP="REDACTED"
+DEST_USER=""
+DEST_PASS=""
+DEST_IP=""
 DEST_PATH="/home/master/applications/REDACTED/public_html"
 
 # ==============================
